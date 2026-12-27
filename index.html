@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>model-fit-check: will this LLM fit?</title>
+<style>
+  :root { --bg:#0f1115; --panel:#181b22; --line:#2a2f3a; --text:#e8e6e1; --muted:#9a9da6;
+          --gold:#d9ae4b; --kv:#5b9bd5; --over:#8a6fb0; --ok:#63c384; --bad:#ef6f6c; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+         font:16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:24px 16px 48px; }
+  h1 { color:var(--gold); margin:0 0 4px; font-size:1.8rem; }
+  p { color:var(--muted); margin:4px 0 16px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:16px; }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px; }
+  .fields { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  label { display:block; font-size:.85rem; color:var(--muted); }
+  input, select { width:100%; margin-top:2px; padding:8px; background:var(--bg); color:var(--text);
+                  border:1px solid var(--line); border-radius:6px; font:inherit; }
+  input:focus, select:focus, button:focus-visible { outline:2px solid var(--gold); outline-offset:1px; }
+  .presets { display:flex; gap:8px; margin-bottom:12px; flex-wrap:wrap; }
+  button { background:transparent; color:var(--gold); border:1px solid var(--gold);
+           border-radius:6px; padding:6px 12px; font:inherit; cursor:pointer; }
+  button:hover { background:var(--gold); color:var(--bg); }
+  #verdict { font-size:1.6rem; font-weight:700; margin-bottom:8px; }
+  .fit { color:var(--ok); } .nofit { color:var(--bad); } .invalid { color:var(--muted); }
+  dl { display:grid; grid-template-columns:1fr auto; gap:4px 12px; margin:0 0 16px; }
+  dt { color:var(--muted); } dd { margin:0; text-align:right; font-variant-numeric:tabular-nums; }
+  .barwrap { position:relative; }
+  .bar { display:flex; height:28px; background:var(--bg); border:1px solid var(--line);
+         border-radius:6px; overflow:hidden; }
+  .bar div { height:100%; }
+  #marker { position:absolute; top:-4px; bottom:-4px; width:2px; background:var(--bad); display:none; }
+  .legend { display:flex; flex-wrap:wrap; gap:12px; margin-top:8px; font-size:.85rem; color:var(--muted); }
+  .legend i { display:inline-block; width:10px; height:10px; margin-right:5px; border-radius:2px; }
+  .note { border-left:3px solid var(--gold); padding-left:12px; margin-top:20px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>model-fit-check</h1>
+  <p>The weights file is only part of the memory an LLM needs. This adds the KV cache for your
+     context length. 1 GB = 1e9 bytes.</p>
+
+  <div class="grid">
+    <section>
+      <div class="presets">
+        <button type="button" data-preset="llm-jp-8b">llm-jp-8b</button>
+        <button type="button" data-preset="llm-jp-33b">llm-jp-33b</button>
+      </div>
+      <form id="form" class="fields" onsubmit="return false">
+        <label>Params (billions)<input id="params_b" type="number" step="any" value="8.59"></label>
+        <label>Weight format
+          <select id="format">
+            <option value="16">BF16 (16 bits)</option>
+            <option value="8">FP8 (8 bits)</option>
+            <option value="4.5" selected>Q4 approx (4.5 bits)</option>
+            <option value="custom">Custom</option>
+          </select>
+        </label>
+        <label>Bits per weight<input id="bits" type="number" step="any" value="4.5" disabled></label>
+        <label>Layers<input id="layers" type="number" value="32"></label>
+        <label>Hidden size<input id="hidden" type="number" value="4096"></label>
+        <label>Heads<input id="heads" type="number" value="32"></label>
+        <label>KV heads<input id="kv_heads" type="number" value="8" placeholder="same as heads"></label>
+        <label>Context (tokens)<input id="context" type="number" value="8192"></label>
+        <label>Batch<input id="batch" type="number" value="1"></label>
+        <label>KV bytes per element<input id="kv_bytes" type="number" step="any" value="2"></label>
+        <label>Overhead %<input id="overhead_pct" type="number" step="any" value="5"></label>
+        <label>VRAM / RAM (GB)<input id="vram_gb" type="number" step="any" value="24"></label>
+      </form>
+    </section>
+
+    <section aria-live="polite">
+      <div id="verdict"></div>
+      <dl>
+        <dt>Weights</dt><dd id="o_weights"></dd>
+        <dt>KV cache</dt><dd id="o_kv"></dd>
+        <dt>Overhead</dt><dd id="o_over"></dd>
+        <dt>Total</dt><dd id="o_total"></dd>
+        <dt>Headroom</dt><dd id="o_head"></dd>
+        <dt>Max context that fits</dt><dd id="o_max"></dd>
+      </dl>
+      <div class="barwrap">
+        <div class="bar" role="img" id="bar">
+          <div id="b_weights" style="background:var(--gold)"></div>
+          <div id="b_kv" style="background:var(--kv)"></div>
+          <div id="b_over" style="background:var(--over)"></div>
+        </div>
+        <div id="marker" title="Available memory"></div>
+      </div>
+      <div class="legend">
+        <span><i style="background:var(--gold)"></i>Weights</span>
+        <span><i style="background:var(--kv)"></i>KV cache</span>
+        <span><i style="background:var(--over)"></i>Overhead</span>
+        <span><i style="border:1px solid var(--muted)"></i>Free</span>
+        <span><i style="background:var(--bad)"></i>Limit (shown when over)</span>
+      </div>
+    </section>
+  </div>
+
+  <p class="note"><strong>Estimates only.</strong> Real runtimes add buffers, memory fragmentation and
+     activations on top of these numbers. Max context is a memory limit and can be larger than the
+     context the model was trained to handle.</p>
+</main>
+
+<script>
+// MATH-START (mirrors model_fit.py; the tests run this block under Node)
+const GB = 1e9;
+const PRESETS = {
+  "llm-jp-8b":  {params_b: 8.59,  layers: 32, hidden: 4096, heads: 32, kv_heads: 8},
+  "llm-jp-33b": {params_b: 33.22, layers: 64, hidden: 5120, heads: 40},
+};
+
+function estimate(i) {
+  const kvHeads = i.kv_heads ?? i.heads;
+  const positive = v => Number.isFinite(v) && v > 0;
+  for (const k of ["params_b", "bits", "kv_bytes", "vram_gb"])
+    if (!positive(i[k])) throw new Error(k + " must be greater than zero");
+  if (!(Number.isFinite(i.overhead_pct) && i.overhead_pct >= 0))
+    throw new Error("overhead_pct must be zero or more");
+  const ints = {layers: i.layers, hidden: i.hidden, heads: i.heads, kv_heads: kvHeads,
+                context: i.context, batch: i.batch};
+  for (const [k, v] of Object.entries(ints))
+    if (!(Number.isInteger(v) && v >= 1)) throw new Error(k + " must be a positive integer");
+  if (i.hidden % i.heads) throw new Error("hidden is not divisible by heads");
+  if (kvHeads > i.heads) throw new Error("kv_heads cannot exceed heads");
+
+  const dim = i.hidden / i.heads;
+  const weights = i.params_b * 1e9 * i.bits / 8 / GB;
+  const perToken = 2 * i.layers * kvHeads * dim * i.batch * i.kv_bytes;
+  const totalFor = kv => (weights + kv) * (1 + i.overhead_pct / 100);
+  const kv = perToken * i.context / GB;
+  const total = totalFor(kv);
+  if (!Number.isFinite(total)) throw new Error("inputs are too large to compute");
+
+  const fits = n => totalFor(perToken * n / GB) <= i.vram_gb;
+  const room = i.vram_gb / (1 + i.overhead_pct / 100) - weights;
+  let max = Math.max(0, Math.floor(room * GB / perToken));
+  for (let step = 0; step < 4; step++) {
+    if (max > 0 && !fits(max)) max--;
+    else if (fits(max + 1)) max++;
+    else break;
+  }
+  return {head_dim: dim, weights_gb: weights, kv_cache_gb: kv, overhead_gb: total - weights - kv,
+          total_gb: total, headroom_gb: i.vram_gb - total, fits: total <= i.vram_gb,
+          max_context: max};
+}
+// MATH-END
+
+const $ = id => document.getElementById(id);
+const num = id => $(id).value.trim() === "" ? NaN : Number($(id).value);
+
+function render() {
+  const inputs = {};
+  for (const k of ["params_b", "bits", "layers", "hidden", "heads", "context",
+                   "batch", "kv_bytes", "overhead_pct", "vram_gb"]) inputs[k] = num(k);
+  if ($("kv_heads").value.trim() !== "") inputs.kv_heads = num("kv_heads");
+
+  let r;
+  try {
+    r = estimate(inputs);
+  } catch (err) {
+    $("verdict").textContent = "Check inputs: " + err.message;
+    $("verdict").className = "invalid";
+    for (const id of ["o_weights", "o_kv", "o_over", "o_total", "o_head", "o_max"])
+      $(id).textContent = "-";
+    for (const id of ["b_weights", "b_kv", "b_over"]) $(id).style.width = "0";
+    $("marker").style.display = "none";
+    $("bar").setAttribute("aria-label", "No estimate");
+    return;
+  }
+  const gb = v => v.toFixed(2) + " GB";
+  $("verdict").textContent = r.fits ? "FIT" : "DOES NOT FIT";
+  $("verdict").className = r.fits ? "fit" : "nofit";
+  $("o_weights").textContent = gb(r.weights_gb);
+  $("o_kv").textContent = gb(r.kv_cache_gb);
+  $("o_over").textContent = gb(r.overhead_gb);
+  $("o_total").textContent = gb(r.total_gb);
+  $("o_head").textContent = gb(r.headroom_gb);
+  $("o_max").textContent = r.max_context.toLocaleString("en-US") + " tokens";
+
+  // When over the limit the bar spans the total and a marker shows the limit.
+  const scale = Math.max(inputs.vram_gb, r.total_gb);
+  const pct = v => (100 * v / scale) + "%";
+  $("b_weights").style.width = pct(r.weights_gb);
+  $("b_kv").style.width = pct(r.kv_cache_gb);
+  $("b_over").style.width = pct(r.overhead_gb);
+  $("marker").style.display = r.fits ? "none" : "block";
+  $("marker").style.left = pct(inputs.vram_gb);
+  $("bar").setAttribute("aria-label",
+    `Weights ${gb(r.weights_gb)}, KV cache ${gb(r.kv_cache_gb)}, ` +
+    `overhead ${gb(r.overhead_gb)}, available ${gb(inputs.vram_gb)}`);
+}
+
+$("form").addEventListener("input", render);
+$("format").addEventListener("change", () => {
+  const custom = $("format").value === "custom";
+  $("bits").disabled = !custom;
+  if (!custom) $("bits").value = $("format").value;
+  render();
+});
+for (const button of document.querySelectorAll("[data-preset]")) {
+  button.addEventListener("click", () => {
+    for (const [k, v] of Object.entries(PRESETS[button.dataset.preset])) $(k).value = v;
+    if (!("kv_heads" in PRESETS[button.dataset.preset])) $("kv_heads").value = "";
+    render();
+  });
+}
+for (const [k, v] of new URLSearchParams(location.search)) {
+  const el = $(k);
+  if (el && k !== "format") el.value = v;
+}
+render();
+</script>
+</body>
+</html>
